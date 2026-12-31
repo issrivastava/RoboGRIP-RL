@@ -1,0 +1,19 @@
+# Python 3.11
+# PyTorch with CUDA 13.2. Without an NVIDIA GPU: delete the next line
+# and change the torch line to torch==2.16.0
+--extra-index-url https://download.pytorch.org/whl/cu132
+torch==2.16.0+cu132
+
+# Simulation and reinforcement learning
+mujoco==4.2.0
+gymnasium==1.4.0
+stable_baselines3==2.9.2
+tensorboard==2.22.0
+numpy==2.4.6
+
+# Vision
+opencv-contrib-python==5.1.0.95
+mediapipe==1.5.0
+
+# Serial link to the arm
+pyserial==3.5
