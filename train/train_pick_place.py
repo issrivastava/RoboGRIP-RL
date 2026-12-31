@@ -1,13 +1,14 @@
-"""Train pick-and-place: imitate the IK controller, then improve with SAC.
+"""Improve the imitation policy for pick-and-place with SAC or PPO.
 
-python train/train_pick_place.py
+python train/imitate.py                        first: the starting policy
+python train/train_pick_place.py --algo sac
+python train/train_pick_place.py --algo ppo
+Add --safe to train with the safety layer switched on, as on the real arm.
 
-1. The IK controller performs the task many times, sometimes disturbed.
-2. The policy learns to copy it (behaviour cloning)       -> bc_model.zip
-3. SAC improves the policy by trial and error. Half of every training batch
-   comes from the demonstrations, and copying them slowly loses importance.
-                                             -> best_model.zip, last_model.zip
-Progress is written to progress.csv in the run folder.
+Both start from exactly the same policy and first train only their critic,
+because an untrained critic would destroy a good policy.
+SAC also keeps half of every batch from the imitation data.
+Writes best_model.zip, last_model.zip and progress.csv to the run folder.
 """
 import argparse
 import csv
@@ -22,53 +23,30 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from gymnasium.wrappers import TimeLimit
-from stable_baselines3 import SAC
-from stable_baselines3.common.callbacks import BaseCallback
+from stable_baselines3 import PPO, SAC
+from stable_baselines3.common.callbacks import BaseCallback, CallbackList
 from stable_baselines3.common.env_util import make_vec_env
 from stable_baselines3.common.utils import polyak_update
-from stable_baselines3.common.vec_env import SubprocVecEnv
+from stable_baselines3.common.vec_env import SubprocVecEnv, VecNormalize
 
 from envs.pick_place_env import EPISODE_STEPS, PickPlaceEnv
 from evaluate_pick_place import evaluate
-from ik_expert import IKExpert
-
-LOG_STD = -2.0  # exploration noise right after imitation
-
-
-def make_env():
-    return TimeLimit(PickPlaceEnv(), max_episode_steps=EPISODE_STEPS)
+from imitate import LOG_STD, NET
+from ppo_policy import TanhPolicy
+from safety.safe_env import SafeEnv
 
 
-def collect_demos(episodes, seed):
-    """Tuples (obs, action done, expert action, reward, next obs)."""
-    env, rows = PickPlaceEnv(), []
-    expert = IKExpert(env)
-    rng = np.random.default_rng(seed)
-    wins = 0
-    for episode in range(episodes):
-        obs, _ = env.reset(seed=1_000_000 * (seed + 1) + episode)
-        expert.reset()
-        noise = np.zeros(6)
-        for step in range(EPISODE_STEPS):
-            best = expert.act()
-            if episode % 2 and step % 10 == 0:
-                # push the arm off course so that recovering is shown too
-                noise[:5] = rng.normal(0, 0.5, 5) * (rng.random() < 0.4)
-            done = np.clip(best + noise, -1, 1).astype(np.float32)
-            after, reward, _, _, info = env.step(done)
-            rows.append((obs, done, best, np.float32(reward), after))
-            obs = after
-        wins += info["is_success"]
-    print(f"Demonstrations: {episodes}, successful: {wins}", flush=True)
-    return [torch.as_tensor(np.stack(c)) for c in zip(*rows)]
+def make_env(safe=False):
+    env = SafeEnv(PickPlaceEnv()) if safe else PickPlaceEnv()
+    return TimeLimit(env, max_episode_steps=EPISODE_STEPS)
 
 
 class DemoSAC(SAC):
     """SAC with demonstrations in every batch and an imitation loss."""
 
     demos = None
-    warmup = 5000         # critic-only updates before the policy may change
-    imitation = (2.0, 0.1)  # weight at the start and at the end
+    warmup = 20_000  # critic-only updates before the policy may change
+    imitation = 5.0  # strength of the pull towards the teacher
     updates = 0
 
     def _excluded_save_params(self):
@@ -77,20 +55,6 @@ class DemoSAC(SAC):
     def sample_demos(self, n):
         i = torch.randint(len(self.demos[0]), (n,), device=self.device)
         return [column[i] for column in self.demos]
-
-    def clone(self, updates, batch_size=512):
-        optimizer = torch.optim.Adam(self.actor.parameters(), lr=1e-3)
-        schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, updates)
-        for _ in range(updates):
-            obs, _, best, _, _ = self.sample_demos(batch_size)
-            mean, log_std, _ = self.actor.get_action_dist_params(obs)
-            loss = (F.mse_loss(torch.tanh(mean), best)
-                    + 0.01 * F.mse_loss(log_std, torch.full_like(log_std, LOG_STD)))
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
-            schedule.step()
-        print(f"Imitation loss: {loss.item():.4f}", flush=True)
 
     def train(self, gradient_steps, batch_size=256):
         self.policy.set_training_mode(True)
@@ -124,10 +88,9 @@ class DemoSAC(SAC):
             logp = logp.view(-1, 1)
             q = torch.cat(self.critic(obs, pi), 1).min(1, keepdim=True).values
             mean, _, _ = self.actor.get_action_dist_params(obs_d)
-            start, end = self.imitation
-            weight = end + (start - end) * self._current_progress_remaining
             actor_loss = ((alpha * logp - q).mean() / q.abs().mean().detach()
-                          + weight * F.mse_loss(torch.tanh(mean), best_d))
+                          + self.imitation * F.smooth_l1_loss(
+                              torch.tanh(mean), best_d, beta=0.1))
             self.actor.optimizer.zero_grad()
             actor_loss.backward()
             self.actor.optimizer.step()
@@ -143,11 +106,11 @@ class DemoSAC(SAC):
 class Progress(BaseCallback):
     """Tests the policy regularly and keeps the best one."""
 
-    def __init__(self, out, every, episodes):
+    def __init__(self, out, every, episodes, safe):
         super().__init__()
         self.out, self.every, self.episodes = out, every, episodes
-        self.env = PickPlaceEnv()
-        self.best = (-1.0, 0.0)
+        self.env = SafeEnv(PickPlaceEnv()) if safe else PickPlaceEnv()
+        self.best = -1.0
         self.next_test = every
         self.start = time.time()
         with open(out / "progress.csv", "w", newline="") as file:
@@ -166,9 +129,8 @@ class Progress(BaseCallback):
         print(f"{steps:>8} steps: success {100 * line[1]:.0f} %, table hits "
               f"{100 * line[2]:.0f} %, time to finish {seconds:.2f} s "
               f"[{(time.time() - self.start) / 60:.1f} min]", flush=True)
-        # most successes without touching the table, then the fastest
-        clean = np.mean(ok & (rows[:, 2] == 0))
-        score = (clean, -seconds if ok.any() else -np.inf)
+        # successes without touching the table; 1 s faster is worth 2 %
+        score = np.mean(ok & (rows[:, 2] == 0)) - 0.02 * np.nan_to_num(seconds)
         if score > self.best:
             self.best = score
             model.save(self.out / "best_model")
@@ -180,45 +142,90 @@ class Progress(BaseCallback):
         return True
 
 
+class PolicyWarmup(BaseCallback):
+    """Keeps the PPO policy fixed until its critic has learned something."""
+
+    def __init__(self, steps):
+        super().__init__()
+        self.steps, self.frozen = steps, False
+
+    def _on_training_start(self):
+        self._freeze(True)
+
+    def _freeze(self, frozen):
+        self.frozen = frozen
+        for parameter in self.model.policy.policy_parameters():
+            parameter.requires_grad_(not frozen)
+
+    def _on_step(self):
+        if self.frozen and self.num_timesteps >= self.steps:
+            self._freeze(False)
+        return True
+
+
+def make_sac(env, start, folder, args):
+    model = DemoSAC(
+        "MlpPolicy", env, policy_kwargs={"net_arch": NET}, learning_rate=1e-4,
+        gamma=0.98, batch_size=512, buffer_size=300_000, learning_starts=2000,
+        train_freq=1, gradient_steps=2, ent_coef="auto_0.001",
+        target_entropy=-12.0, seed=args.seed, device=args.device)
+    model.actor.load_state_dict(start.actor.state_dict())
+    for group in model.critic.optimizer.param_groups:
+        group["lr"] = 3e-4
+    model.demos = [c.to(model.device) for c in torch.load(folder / "dataset.pt")]
+    # SB3 acts randomly until learning_starts; use the imitation policy instead
+    model._sample_action = lambda learning_starts, noise=None, n_envs=1: (
+        SAC._sample_action(model, 0, noise, n_envs))
+    return model
+
+
+def make_ppo(env, start, args):
+    model = PPO(
+        TanhPolicy, VecNormalize(env, norm_obs=False, gamma=0.99),
+        policy_kwargs={"net_arch": {"pi": NET, "vf": NET},
+                       "activation_fn": torch.nn.ReLU},
+        learning_rate=1e-4, gamma=0.99, n_steps=440, batch_size=880, n_epochs=5,
+        clip_range=0.1, target_kl=0.02, seed=args.seed, device=args.device)
+    model.policy.copy_sac_actor(start.actor, LOG_STD)
+    return model
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--steps", type=int, default=200_000)
-    parser.add_argument("--demos", type=int, default=200)
-    parser.add_argument("--clone-updates", type=int, default=15_000)
-    parser.add_argument("--test-every", type=int, default=10_000)
-    parser.add_argument("--test-episodes", type=int, default=40)
+    parser.add_argument("--algo", choices=["sac", "ppo"], required=True)
+    parser.add_argument("--safe", action="store_true")
+    parser.add_argument("--start", default="runs/imitation_seed0",
+                        help="folder written by imitate.py")
+    parser.add_argument("--steps", type=int, default=None)
+    parser.add_argument("--tests", type=int, default=15)
+    parser.add_argument("--test-episodes", type=int, default=60)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--name", default=None)
     args = parser.parse_args()
 
     torch.set_num_threads(4)
-    out = ROOT / "runs" / (args.name or f"pick_place_seed{args.seed}")
+    folder = ROOT / args.start
+    start = SAC.load(folder / "imitation_model", device="cpu")
+    steps = args.steps or (150_000 if args.algo == "sac" else 2_000_000)
+    out = ROOT / "runs" / (args.name or 
+                           f"pick_place_{args.algo}{'_safe' * args.safe}"
+                           f"_seed{args.seed}")
     out.mkdir(parents=True, exist_ok=True)
-    env = make_vec_env(make_env, n_envs=4, seed=args.seed, vec_env_cls=SubprocVecEnv)
-    model = DemoSAC(
-        "MlpPolicy", env, learning_rate=3e-4, gamma=0.97, batch_size=256,
-        buffer_size=300_000, learning_starts=2000, train_freq=1, gradient_steps=2,
-        ent_coef="auto_0.01", target_entropy=-12.0, seed=args.seed,
-        device=args.device)
-    tick = time.time()
-    model.demos = [c.to(model.device) for c in collect_demos(args.demos, args.seed)]
-    print(f"  took {time.time() - tick:.0f} s", flush=True)
-    tick = time.time()
-    model.clone(args.clone_updates)
-    print(f"  took {time.time() - tick:.0f} s", flush=True)
-    model.save(out / "bc_model")
-
-    progress = Progress(out, args.test_every, args.test_episodes)
+    env = make_vec_env(make_env, n_envs=4 if args.algo == "sac" else 8,
+                       seed=args.seed, vec_env_cls=SubprocVecEnv,
+                       env_kwargs={"safe": args.safe})
+    progress = Progress(out, steps // args.tests, args.test_episodes, args.safe)
+    if args.algo == "sac":
+        model, callback = make_sac(env, start, folder, args), progress
+    else:
+        model = make_ppo(env, start, args)
+        callback = CallbackList([PolicyWarmup(steps // 10), progress])
     progress.test(model, 0)
-    # SB3 acts randomly until learning_starts; use the cloned policy instead
-    model._sample_action = lambda learning_starts, noise=None, n_envs=1: (
-        SAC._sample_action(model, 0, noise, n_envs))
     try:
-        model.learn(args.steps, callback=progress)
+        model.learn(steps, callback=callback)
     except KeyboardInterrupt:
         print("Stopped early")
-    del model._sample_action
     model.save(out / "last_model")
     env.close()
     print(f"Saved to {out}", flush=True)

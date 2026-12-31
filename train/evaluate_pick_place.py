@@ -1,6 +1,7 @@
 """Compare pick-and-place controllers on the same random episodes.
 
 python train/evaluate_pick_place.py --ik
+python train/evaluate_pick_place.py --teacher   (IK without memory)
 python train/evaluate_pick_place.py --model runs/pick_place_seed0/best_model.zip
 Options: --nominal (no randomization), --safe (safety layer), --view (watch)
 """
@@ -16,6 +17,7 @@ import numpy as np
 
 from envs.pick_place_env import DT, EPISODE_STEPS, PickPlaceEnv
 from ik_expert import IKExpert
+from reactive_expert import ReactiveExpert
 from safety.safe_env import SafeEnv
 
 
@@ -56,6 +58,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--ik", action="store_true")
+    group.add_argument("--teacher", action="store_true")
     group.add_argument("--model")
     parser.add_argument("--episodes", type=int, default=100)
     parser.add_argument("--seed", type=int, default=10_000)
@@ -68,15 +71,16 @@ if __name__ == "__main__":
                        render_mode="human" if args.view else None)
     if args.safe:
         env = SafeEnv(env)
-    if args.ik:
-        expert = IKExpert(env)
+    if args.ik or args.teacher:
+        expert = IKExpert(env) if args.ik else ReactiveExpert(env)
         rows = evaluate(env, lambda obs: expert.act(), args.episodes, args.seed,
                         expert.reset, args.view)
     else:
         import torch
-        from stable_baselines3 import SAC
+        from stable_baselines3 import PPO, SAC
         torch.set_num_threads(1)
-        policy = SAC.load(args.model, device="cpu")
+        loader = PPO if "ppo" in args.model.lower() else SAC
+        policy = loader.load(args.model, device="cpu")
         rows = evaluate(env, lambda obs: policy.predict(obs, deterministic=True)[0],
                         args.episodes, args.seed, None, args.view)
     env.close()
