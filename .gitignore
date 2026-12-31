@@ -1,0 +1,15 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Training output (recreate with train/train.py)
+runs/
+
+# MuJoCo
+MUJOCO_LOG.TXT
+
+# Secrets and editor files
+.env
+.vscode/
+.idea/

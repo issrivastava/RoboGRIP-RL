@@ -1,0 +1,87 @@
+<mujoco model="robogrip_arm">
+  <compiler angle="radian"/>
+  <option timestep="0.002" integrator="implicitfast"/>
+
+  <default>
+    <joint damping="0.3" armature="0.005"/>
+    <geom rgba="0.7 0.72 0.75 1"/>
+    <!-- MG996R: about 1 Nm -->
+    <default class="mg996r">
+      <position kp="30" kv="1" forcerange="-1 1" ctrlrange="-1.57 1.57"/>
+    </default>
+    <!-- MG90S: about 0.2 Nm -->
+    <default class="mg90s">
+      <position kp="5" kv="0.1" forcerange="-0.2 0.2" ctrlrange="-1.57 1.57"/>
+    </default>
+  </default>
+
+  <worldbody>
+    <light pos="0 0 1.5"/>
+    <geom name="table" type="plane" size="0.6 0.6 0.05" rgba="0.55 0.45 0.35 1"/>
+    <geom name="base" type="cylinder" pos="0 0 0.03" size="0.05 0.03" rgba="0.2 0.2 0.2 1"/>
+
+    <!-- All link lengths and masses are PLACEHOLDERS: measure the real kit -->
+    <body name="turret" pos="0 0 0.06">
+      <joint name="base_yaw" axis="0 0 1" range="-1.57 1.57"/>
+      <geom name="turret" type="cylinder" pos="0 0 0.02" size="0.03 0.017" mass="0.1"/>
+
+      <body name="upper_arm" pos="0 0 0.035">
+        <joint name="shoulder" axis="0 1 0" range="-1.57 1.57"/>
+        <geom name="upper_arm" type="capsule" fromto="0 0 0 0 0 0.105" size="0.016" mass="0.12"/>
+
+        <body name="forearm" pos="0 0 0.105">
+          <joint name="elbow" axis="0 1 0" range="-0.35 2.79"/>
+          <geom name="forearm" type="capsule" fromto="0 0 0 0 0 0.098" size="0.014" mass="0.1"/>
+
+          <body name="wrist" pos="0 0 0.098">
+            <joint name="wrist_pitch" axis="0 1 0" range="-0.35 2.79"/>
+            <geom name="wrist" type="capsule" fromto="0 0 0 0 0 0.03" size="0.012" mass="0.07"/>
+
+            <body name="hand" pos="0 0 0.04">
+              <joint name="wrist_roll" axis="0 0 1" range="-1.57 1.57"/>
+              <geom name="palm" type="box" pos="0 0 0.025" size="0.012 0.03 0.008" mass="0.05"/>
+              <site name="grasp_point" pos="0 0 0.075" size="0.004" rgba="0 1 0 1"/>
+
+              <body name="finger_l" pos="0 0 0.035">
+                <joint name="finger_left" type="slide" axis="0 1 0" range="0 0.022" damping="2"/>
+                <geom name="finger_l" type="box" pos="0 0.003 0.025" size="0.008 0.003 0.025"
+                      mass="0.01" friction="1.5 0.02 0.001" rgba="0.3 0.3 0.3 1"/>
+              </body>
+              <body name="finger_r" pos="0 0 0.035">
+                <joint name="finger_right" type="slide" axis="0 -1 0" range="0 0.022" damping="2"/>
+                <geom name="finger_r" type="box" pos="0 -0.003 0.025" size="0.008 0.003 0.025"
+                      mass="0.01" friction="1.5 0.02 0.001" rgba="0.3 0.3 0.3 1"/>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+    </body>
+
+    <body name="cube" pos="0.17 0 0.015">
+      <freejoint name="cube_joint"/>
+      <geom name="cube" type="box" size="0.015 0.015 0.015" mass="0.01"
+            friction="1.2 0.02 0.001" rgba="0.9 0.2 0.2 1"/>
+    </body>
+  </worldbody>
+
+  <equality>
+    <joint joint1="finger_left" joint2="finger_right"/>
+  </equality>
+
+  <actuator>
+    <position name="base_yaw"    joint="base_yaw"    class="mg996r"/>
+    <position name="shoulder"    joint="shoulder"    class="mg996r"/>
+    <position name="elbow"       joint="elbow"       class="mg996r" ctrlrange="-0.35 2.79"/>
+    <position name="wrist_pitch" joint="wrist_pitch" class="mg996r" ctrlrange="-0.35 2.79"/>
+    <position name="wrist_roll"  joint="wrist_roll"  class="mg90s"/>
+    <position name="gripper"     joint="finger_left" kp="300" kv="5"
+              forcerange="-5 5" ctrlrange="0 0.022"/>
+  </actuator>
+
+  <keyframe>
+    <key name="home"
+         qpos="0 0.4 1.2 1.5 0  0.02 0.02  0.17 0 0.015 1 0 0 0"
+         ctrl="0 0.4 1.2 1.5 0 0.02"/>
+  </keyframe>
+</mujoco>
