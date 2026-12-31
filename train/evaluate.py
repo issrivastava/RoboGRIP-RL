@@ -2,7 +2,7 @@
 
 python train/evaluate.py --ik
 python train/evaluate.py --model runs/reach_sac_seed0/best_model.zip
-Add --view to watch.
+Add --view to watch, --safe to put the safety layer in between.
 """
 import argparse
 import sys
@@ -18,6 +18,7 @@ from stable_baselines3 import PPO, SAC
 
 from envs.reach_env import MAX_STEP, ReachEnv
 from ik import solve_ik
+from safety.safe_env import SafeEnv
 
 parser = argparse.ArgumentParser()
 group = parser.add_mutually_exclusive_group(required=True)
@@ -25,6 +26,7 @@ group.add_argument("--ik", action="store_true")
 group.add_argument("--model")
 parser.add_argument("--episodes", type=int, default=100)
 parser.add_argument("--view", action="store_true")
+parser.add_argument("--safe", action="store_true")
 args = parser.parse_args()
 
 if args.model:
@@ -32,19 +34,22 @@ if args.model:
     policy = loader.load(args.model, device="cpu")
 
 env = ReachEnv("human" if args.view else None)
+if args.safe:
+    env = SafeEnv(env)
+arm = env.unwrapped
 successes, collisions, errors, times, latencies = 0, 0, [], [], []
 
 for episode in range(args.episodes):
     obs, _ = env.reset(seed=10_000 + episode)
     if args.ik:
-        q = solve_ik(env.model, env.goal)
+        q = solve_ik(arm.model, arm.goal)
         if q is None:
-            raise RuntimeError(f"IK cannot reach {env.goal}")
+            raise RuntimeError(f"IK cannot reach {arm.goal}")
     collided, reached_at = False, None
     for step in range(100):
         tick = time.perf_counter()
         if args.ik:
-            action = np.clip((q - env.cmd) / MAX_STEP, -1, 1)
+            action = np.clip((q - arm.cmd) / MAX_STEP, -1, 1)
         else:
             action, _ = policy.predict(obs, deterministic=True)
         latencies.append(time.perf_counter() - tick)

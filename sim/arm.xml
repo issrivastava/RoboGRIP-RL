@@ -1,6 +1,7 @@
 <mujoco model="robogrip_arm">
   <compiler angle="radian"/>
-  <option timestep="0.002" integrator="implicitfast"/>
+  <!-- elliptic cone and impratio stop a gripped cube from slowly sliding out -->
+  <option timestep="0.002" integrator="implicitfast" cone="elliptic" impratio="10"/>
 
   <default>
     <joint damping="0.3" armature="0.005"/>

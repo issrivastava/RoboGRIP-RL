@@ -6,6 +6,12 @@ __pycache__/
 # Training output (recreate with train/train.py)
 runs/
 
+# Downloaded detection models
+vision/models/
+
+# Recordings
+*.mp4
+
 # MuJoCo
 MUJOCO_LOG.TXT
 
